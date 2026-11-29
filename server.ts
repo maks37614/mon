@@ -10,7 +10,7 @@ import { Store } from "./backend/store";
 import { Auth, Vault, safeEqual } from "./backend/security";
 import { MarketData } from "./backend/market";
 import { Scanner } from "./backend/scanner";
-import { HookFormationSources, confirmedRestOnly, CONFIRMED_REST_POLL_MS } from "./backend/hookFormationSources";
+import { HookFormationSources, confirmedRestOnly } from "./backend/hookFormationSources";
 import { HookReceiptStore } from "./backend/hookReceiptStore";
 import { Trading } from "./backend/trading";
 import { ExchangeGateway, exchangeError } from "./backend/exchange";
@@ -300,7 +300,7 @@ export function createApplication(options: Options) {
         const refresh = () => void options.formationSources!.refresh(trading.settings());
         refresh();
         options.formationSources.startWake(()=>trading.settings());
-        sourceTimer = setInterval(refresh, confirmedRestOnly()?CONFIRMED_REST_POLL_MS:15_000);
+        sourceTimer = setInterval(refresh, confirmedRestOnly()?1000:15_000);
       }
       trading.start();
       if (options.schedulerMode === "internal")
