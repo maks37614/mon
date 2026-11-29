@@ -173,3 +173,31 @@ test("rotating feed distinguishes full catalog from fresh checks and expires on 
     assert.match(Object.values(source.diagnostics())[0],/покриття ротації/);
   }finally{if(previous===undefined)delete process.env.HOOK_CONFIRMED_FEED;else process.env.HOOK_CONFIRMED_FEED=previous;}
 });
+
+test("REST-only mode polls cached confirmations at three seconds, suppresses early and wake sources",async()=>{
+ const keys=["HOOK_CONFIRMED_FEED","HOOK_CONFIRMED_REST_ONLY","HOOK_CONFIRMED_WS"] as const;
+ const old=keys.map(k=>process.env[k]);keys.forEach(k=>process.env[k]="1");
+ try{
+  let clock=now,requests:string[]=[],cacheOnly=true;
+  const payload=()=>({success:true,version:1,cacheOnly,scope:{exchange:"binance",marketType:"futures",timeframe:"1m",minVolumeUsd:0},
+    generatedAt:clock,scannedCoins:1,scannedPatterns:1,candidateLimit:100,count:1,confirmedCount:1,
+    rotationCoverage:{universe:100,checkedLatestClose:1,attemptedSinceClose:1,neverChecked:99,latestCloseAt:now,
+      catalogAt:now,lastAttemptAt:now,lastCompletedAt:now,freshRows:1,batchBudget:75},
+    journalEnabled:false,eventIds:[],data:[coin]});
+  const source=new HookFormationSources((async(input)=>{requests.push(String(input));return Response.json(payload());}) as typeof fetch,()=>clock);
+  const s={...settings,hookEarlyFormations:true};
+  source.startWake(()=>s);
+  assert.deepEqual(source.receiptDiagnostics().wake,{enabled:false,connected:false});
+  await source.refresh(s);
+  assert.equal(requests.length,1);
+  assert.match(requests[0],/confirmed-entries\?/);
+  assert.match(requests[0],/cacheOnly=1/);
+  assert.equal(source.eligibleSignals(s).length,1);
+  assert.equal(source.coverage(s).length,1);
+  clock+=2999;await source.refresh(s);assert.equal(requests.length,1);
+  clock+=1;await source.refresh(s);assert.equal(requests.length,2);
+  cacheOnly=false;clock+=3000;await source.refresh(s);
+  assert.equal(source.eligibleSignals(s).length,0);
+  assert.match(Object.values(source.diagnostics())[0],/спільний кеш/);
+ }finally{keys.forEach((k,i)=>{if(old[i]===undefined)delete process.env[k];else process.env[k]=old[i];});}
+});
