@@ -145,3 +145,31 @@ test("confirmed feed reports upstream coverage and fails closed on inconsistent 
     assert.match(Object.values(source.diagnostics())[0],/лічильники/);
   }finally{if(previous===undefined)delete process.env.HOOK_CONFIRMED_FEED;else process.env.HOOK_CONFIRMED_FEED=previous;}
 });
+
+test("rotating feed distinguishes full catalog from fresh checks and expires on candle boundary",async()=>{
+  const previous=process.env.HOOK_CONFIRMED_FEED;
+  process.env.HOOK_CONFIRMED_FEED="1";
+  try{
+    let clock=now+59000,requests=0;
+    const initial={success:true,version:1,scope:{exchange:"binance",marketType:"futures",timeframe:"1m",minVolumeUsd:0},
+      generatedAt:clock,scannedCoins:1,scannedPatterns:1,candidateLimit:100,count:1,confirmedCount:1,
+      rotationCoverage:{universe:100,checkedLatestClose:1,attemptedSinceClose:1,neverChecked:99,latestCloseAt:now,
+        catalogAt:now,lastAttemptAt:now,lastCompletedAt:now,freshRows:1,batchBudget:75},
+      journalEnabled:false,eventIds:[],data:[coin]};
+    let payload=initial;
+    const source=new HookFormationSources((async()=>{requests++;return Response.json(payload);}) as typeof fetch,()=>clock);
+    await source.refresh(settings);
+    assert.equal(source.eligibleSignals(settings).length,1);
+    assert.equal(source.coverage(settings)[0].upstream?.rotationCoverage?.universe,100);
+    clock=now+61000;
+    assert.equal(source.eligibleSignals(settings).length,0);
+    assert.equal(source.coverage(settings)[0].fresh,false);
+    clock=now+65000;
+    payload={...initial,generatedAt:clock,rotationCoverage:{...initial.rotationCoverage,latestCloseAt:now+60000,
+      checkedLatestClose:0,freshRows:1}};
+    await source.refresh(settings);
+    assert.equal(requests,2);
+    assert.equal(source.eligibleSignals(settings).length,0);
+    assert.match(Object.values(source.diagnostics())[0],/покриття ротації/);
+  }finally{if(previous===undefined)delete process.env.HOOK_CONFIRMED_FEED;else process.env.HOOK_CONFIRMED_FEED=previous;}
+});
