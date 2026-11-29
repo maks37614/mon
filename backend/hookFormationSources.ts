@@ -22,7 +22,9 @@ function retryAfter(value:string|null,now:number):number|null {
   return Number.isFinite(at) && at>now ? Math.min(at,now+300_000) : null;
 }
 type Connection = { lastAttemptAt: number; lastSuccessAt: number | null; consecutiveFailures: number; lastResponseMs: number | null };
-type UpstreamSummary={scannedCoins:number;scannedPatterns:number;confirmedCount:number;candidateLimit:number;diagnostics?:{passed:number;confirmed:number;breakoutConfirmed:number;statuses:Rejections;rejectionCounts:Rejections}};
+type RotationCoverage={universe:number;checkedLatestClose:number;attemptedSinceClose:number;neverChecked:number;
+  latestCloseAt:number;catalogAt:number;lastAttemptAt:number|null;lastCompletedAt:number|null;freshRows:number;batchBudget:number};
+type UpstreamSummary={rotationCoverage?:RotationCoverage;scannedCoins:number;scannedPatterns:number;confirmedCount:number;candidateLimit:number;diagnostics?:{passed:number;confirmed:number;breakoutConfirmed:number;statuses:Rejections;rejectionCounts:Rejections}};
 type Snapshot = { upstream?:UpstreamSummary; rejected: Rejections; rows: Map<string, Row>; startedAt: number; checkedAt: number; receivedCoins: number; receivedPatterns: number; responseMs: number };
 const TYPES: Record<string,string> = {
   double_top:"Double Top", double_bottom:"Double Bottom", asc_triangle:"Ascending Triangle",
@@ -251,6 +253,24 @@ export class HookFormationSources {
               body.data.length>body.scannedCoins||body.confirmedCount>body.scannedPatterns)
               throw new Error("Некоректні лічильники покриття h00k");
             upstream={scannedCoins:body.scannedCoins,scannedPatterns:body.scannedPatterns,confirmedCount:body.confirmedCount,candidateLimit:body.candidateLimit};
+            const rotation=body.rotationCoverage;
+            if(rotation!==undefined){
+              const count=(n:unknown)=>typeof n==="number"&&Number.isSafeInteger(n)&&n>=0&&n<=body.candidateLimit;
+              const timestamp=(n:unknown)=>typeof n==="number"&&Number.isSafeInteger(n)&&n>0&&n<=at+2000;
+              if(!rotation||rotation.universe!==body.candidateLimit||rotation.freshRows!==body.scannedCoins||
+                !count(rotation.checkedLatestClose)||!count(rotation.attemptedSinceClose)||!count(rotation.neverChecked)||
+                rotation.freshRows>rotation.checkedLatestClose||
+                !timestamp(rotation.latestCloseAt)||rotation.latestCloseAt%tfMs(timeframe)!==0||
+                !timestamp(rotation.catalogAt)||at-rotation.catalogAt>MAX_AGE||
+                (rotation.lastAttemptAt!==null&&!timestamp(rotation.lastAttemptAt))||
+                (rotation.lastCompletedAt!==null&&!timestamp(rotation.lastCompletedAt))||
+                !Number.isSafeInteger(rotation.batchBudget)||rotation.batchBudget<1||rotation.batchBudget>75)
+                throw new Error("Некоректне покриття ротації h00k");
+              upstream.rotationCoverage={universe:rotation.universe,checkedLatestClose:rotation.checkedLatestClose,
+                attemptedSinceClose:rotation.attemptedSinceClose,neverChecked:rotation.neverChecked,
+                latestCloseAt:rotation.latestCloseAt,catalogAt:rotation.catalogAt,lastAttemptAt:rotation.lastAttemptAt,
+                lastCompletedAt:rotation.lastCompletedAt,freshRows:rotation.freshRows,batchBudget:rotation.batchBudget};
+            }
             const d=body.scanDiagnostics;
             if(d!==undefined){
               const validCount=(n:unknown)=>typeof n==="number"&&Number.isSafeInteger(n)&&n>=0&&n<=body.scannedPatterns;
