@@ -299,6 +299,7 @@ export function createApplication(options: Options) {
       if (options.formationSources) {
         const refresh = () => void options.formationSources!.refresh(trading.settings());
         refresh();
+        options.formationSources.startWake(()=>trading.settings());
         sourceTimer = setInterval(refresh, 15_000);
       }
       trading.start();
@@ -308,6 +309,7 @@ export function createApplication(options: Options) {
     async stop() {
       if (scheduler) clearInterval(scheduler);
       if (sourceTimer) clearInterval(sourceTimer);
+      options.formationSources?.stopWake();
       options.formationSources?.invalidate();
       await trading.stop();
       if (scanner.task) await scanner.task;
