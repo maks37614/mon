@@ -175,7 +175,19 @@ export class HookFormationSources {
         let data: unknown;
         if (source === "regular") {
           const query = new URLSearchParams({exchange, timeframe, marketType:"futures", minVolume:String(minVolumeUsd)});
-          const body=await this.request("/api/screener/scan?" + query);
+          // Opt-in until the matching h00k server endpoint is deployed and verified.
+          // Never fall back silently on a version/scope mismatch.
+          const confirmedFeed = process.env.HOOK_CONFIRMED_FEED === "1";
+          const body=await this.request((confirmedFeed ? "/api/formations/confirmed-entries?" : "/api/screener/scan?") + query);
+          if (confirmedFeed) {
+            const s=body.scope, at=this.now();
+            if(body.version!==1 || s?.exchange!==exchange || s?.timeframe!==timeframe ||
+              s?.marketType!=="futures" || s?.minVolumeUsd!==minVolumeUsd ||
+              !Number.isSafeInteger(body.generatedAt) || body.generatedAt>at+2000 || at-body.generatedAt>MAX_AGE ||
+              !Array.isArray(body.data) || !Number.isSafeInteger(body.confirmedCount) ||
+              body.confirmedCount!==body.data.reduce((n:number,c:any)=>n+(Array.isArray(c?.formations)?c.formations.length:0),0))
+              throw new Error("Некоректна версія, область або час каналу підтверджених входів");
+          }
           data=body.data;
           if (body.count!==undefined && (!Array.isArray(data) || body.count!==data.length))
             throw new Error("Неповна відповідь звичайних формацій h00k");
@@ -298,7 +310,7 @@ export class HookFormationSources {
     const row=this.exactRegularRow(signal,settings);
     if(!row) return ["Формація h00k більше не актуальна"];
     const reasons=[...row.blockReasons];
-    if(settings.confirmedOnly && signal.status!=="confirmed") reasons.push("Вхід h00k ще не підтверджено");
+    if(signal.status!=="confirmed") reasons.push("Вхід h00k ще не підтверджено");
     if(this.now()-signal.candleAt>settings.maxSignalAgeSeconds*1000) reasons.push("Перевищено максимальний вік сигналу");
     if(!signalAllowsEntry(signal,settings,this.now()) && !reasons.length) reasons.push("Не відповідає фільтрам входу");
     return reasons;
@@ -323,6 +335,7 @@ export class HookFormationSources {
           else if(now-row.signal.candleAt>Math.max(tfMs(row.signal.timeframe),settings.maxSignalAgeSeconds*1000)) add("Перевищено максимальний вік сигналу");
           else add("Не відповідає фільтрам видимості");
         } else if(row.blocked) add(row.blockReasons[0]??"Торговий план заблоковано");
+        else if(row.signal.status!=="confirmed") add("Вхід h00k ще не підтверджено");
         else if(!signalAllowsEntry(row.signal,settings,now)) add("Перевищено максимальний вік сигналу або рання формація");
       }
       return {lastAttemptAt:connection?.lastAttemptAt??null,lastSuccessAt:connection?.lastSuccessAt??null,consecutiveFailures:connection?.consecutiveFailures??0,lastResponseMs:connection?.lastResponseMs??null,nextRetryAt:this.retryAt.get(key)??null,rejectionCounts,key,timeframe,source,supported,checkedAt:snapshot?.checkedAt??null,responseMs:snapshot?.responseMs??null,
