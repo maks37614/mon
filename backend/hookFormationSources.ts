@@ -130,8 +130,22 @@ export class HookFormationSources {
   private receiptBusy=false;
   private receiptError:string|null=null;
   private nextReceiptAt=0;
+  private decisionAuditError:string|null=null;
   attachReceiptStore(store:HookReceiptStore){this.receipts=store;}
-  receiptDiagnostics(){return {enabled:!!this.receipts,busy:this.receiptBusy,error:this.receiptError,...this.receipts?.stats()};}
+  receiptDiagnostics(){
+    try{return {enabled:!!this.receipts,busy:this.receiptBusy,error:this.receiptError,decisionAuditError:this.decisionAuditError,
+      ...this.receipts?.stats(),decisions:this.receipts?.decisionStats()};}
+    catch{return {enabled:!!this.receipts,error:"Не вдалося прочитати локальний журнал h00k"};}
+  }
+  recordEntryDecision(signal:Signal,mode:"paper"|"live",state:"opened"|"pending"|"skipped",reason:string){
+    if(!this.receipts||signal.source!=="hook_regular"||signal.status!=="confirmed")return;
+    try{
+      const eventId=createHash("sha256").update(JSON.stringify([signal.exchange,signal.symbol,signal.timeframe,
+        signal.sourceFormationId,signal.sourceStatus,signal.candleAt])).digest("hex");
+      this.receipts.decision(eventId,mode,signal.symbol,signal.timeframe,state,reason,this.now());
+      this.decisionAuditError=null;
+    }catch{this.decisionAuditError="Не вдалося записати рішення щодо входу";}
+  }
   private receiptHeader():Record<string,string>{
     const token=process.env.HOOK_CONFIRMED_TOKEN;
     return token&&token.length>=32?{Authorization:"Bearer "+token}:{};
