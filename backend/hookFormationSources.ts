@@ -136,7 +136,7 @@ export class HookFormationSources {
     this.wake=new HookEntryWake((exchange,timeframe)=>{
       const s=settings();
       if(s.exchange===exchange&&s.timeframes.includes(timeframe)&&enabled(s,"regular"))
-        void this.refreshScope(exchange,timeframe,"regular",s.hookMinVolumeUsd??0);
+        void this.refreshScope(exchange,timeframe,"regular",s.hookMinVolumeUsd??0,true);
     });
     this.wake.start();
   }
@@ -215,14 +215,19 @@ export class HookFormationSources {
     if (body?.success !== true) throw new Error("Некоректна відповідь h00k");
     return body;
   }
-  private refreshScope(exchange: Exchange, timeframe: string, source: Source, minVolumeUsd:number) {
+  private refreshScope(exchange: Exchange, timeframe: string, source: Source, minVolumeUsd:number,wake=false) {
     const key = scope(exchange, timeframe, source, minVolumeUsd);
     const existing = this.jobs.get(key);
     if (existing) return existing;
     if (this.now() < (this.retryAt.get(key) ?? 0)) return Promise.resolve();
     const cached = this.snapshots.get(key);
-    if (cached && this.now()>=cached.checkedAt &&
-      this.now()<Math.max(cached.startedAt+POLL_MS,cached.checkedAt+MIN_REST_AFTER_RESPONSE_MS)) return Promise.resolve();
+    if(cached&&this.now()>=cached.checkedAt){
+      // Only a proven rotating endpoint is cheap/cache-only. Legacy scans keep
+      // the original throttling. Do not bypass error backoff or concurrent jobs.
+      const fast=!!cached.upstream?.rotationCoverage&&(wake||!this.snapshotActive(cached,timeframe,this.now()));
+      const poll=fast?5000:POLL_MS,rest=fast?5000:MIN_REST_AFTER_RESPONSE_MS;
+      if(this.now()<Math.max(cached.startedAt+poll,cached.checkedAt+rest))return Promise.resolve();
+    }
     const generation = this.generation;
     const started = this.now();
     const previous = this.connections.get(key);
