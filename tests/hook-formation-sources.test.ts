@@ -122,3 +122,26 @@ test("source invalidation aborts old network requests",async()=>{
  const pending=source.refresh(settings);source.invalidate();assert.equal(signal?.aborted,true);
  release(Response.json({success:true,data:[coin]}));await pending;assert.equal(source.eligibleSignals(settings).length,0);
 });
+
+test("confirmed feed reports upstream coverage and fails closed on inconsistent counters",async()=>{
+  const previous=process.env.HOOK_CONFIRMED_FEED;
+  process.env.HOOK_CONFIRMED_FEED="1";
+  try{
+    const payload={success:true,version:1,scope:{exchange:"binance",marketType:"futures",timeframe:"1m",minVolumeUsd:0},
+      generatedAt:now,scannedCoins:75,scannedPatterns:20,candidateLimit:75,count:1,confirmedCount:1,
+      scanDiagnostics:{passed:1,confirmed:1,breakoutConfirmed:3,statuses:{breakout:3,forming:17},rejectionCounts:{"R:R нижче мінімуму":10}},
+      journalEnabled:false,eventIds:[],data:[coin]};
+    let response=payload,request="";
+    const source=new HookFormationSources((async(input)=>{request=String(input);return Response.json(response);}) as typeof fetch,()=>now);
+    await source.refresh(settings);
+    assert.match(request,/confirmed-entries\?/);
+    assert.equal(source.eligibleSignals(settings).length,1);
+    assert.equal(source.coverage(settings)[0].upstream?.scannedCoins,75);
+    assert.equal(source.coverage(settings)[0].upstream?.diagnostics?.rejectionCounts["R:R нижче мінімуму"],10);
+    source.invalidate();
+    response={...payload,scannedPatterns:0};
+    await source.refresh(settings);
+    assert.equal(source.eligibleSignals(settings).length,0);
+    assert.match(Object.values(source.diagnostics())[0],/лічильники/);
+  }finally{if(previous===undefined)delete process.env.HOOK_CONFIRMED_FEED;else process.env.HOOK_CONFIRMED_FEED=previous;}
+});
