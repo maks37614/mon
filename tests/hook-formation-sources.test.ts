@@ -203,3 +203,49 @@ test("REST-only mode polls cached confirmations at three seconds, suppresses ear
   assert.match(Object.values(source.diagnostics())[0],/спільний кеш/);
  }finally{keys.forEach((k,i)=>{if(old[i]===undefined)delete process.env[k];else process.env[k]=old[i];});}
 });
+
+test("REST-only misconfiguration never falls back to ordinary or early scanning",async()=>{
+ const keys=["HOOK_CONFIRMED_FEED","HOOK_CONFIRMED_REST_ONLY","HOOK_CONFIRMED_WS"] as const;
+ const old=keys.map(k=>process.env[k]);process.env.HOOK_CONFIRMED_FEED="0";process.env.HOOK_CONFIRMED_REST_ONLY="1";process.env.HOOK_CONFIRMED_WS="1";
+ try{
+   let requests=0;
+   const source=new HookFormationSources((async()=>{requests++;return Response.json({success:true,data:[coin]});}) as typeof fetch,()=>now);
+   const s={...settings,hookEarlyFormations:true};
+   source.startWake(()=>s);
+   await source.refresh(s);
+   assert.equal(requests,0);
+   assert.equal(source.eligibleSignals(s).length,0);
+   assert.match(Object.values(source.diagnostics())[0],/канал підтверджених входів/);
+ }finally{keys.forEach((k,i)=>{if(old[i]===undefined)delete process.env[k];else process.env[k]=old[i];});}
+});
+test("REST-only expires by server generation time and preserves valid coverage telemetry",async()=>{
+ const keys=["HOOK_CONFIRMED_FEED","HOOK_CONFIRMED_REST_ONLY"] as const;
+ const old=keys.map(k=>process.env[k]);keys.forEach(k=>process.env[k]="1");
+ try{
+   let clock=now+5000,generatedAt=now,observed=1;
+   const payload=()=>({success:true,version:1,cacheOnly:true,scope:{exchange:"binance",marketType:"futures",timeframe:"1m",minVolumeUsd:0},
+     generatedAt,scannedCoins:1,scannedPatterns:1,candidateLimit:100,count:1,confirmedCount:1,
+     rotationCoverage:{universe:100,checkedLatestClose:1,attemptedSinceClose:1,neverChecked:99,latestCloseAt:now,
+       catalogAt:now,lastAttemptAt:now,lastCompletedAt:now,freshRows:1,batchBudget:75,
+       firstCheckCoverage:{windowMs:180000,windowElapsed:false,observed,checkedWithinWindow:1,checkedAfterWindow:0,
+         notYetChecked:99,missedWindow:null,p50Ms:0,p95Ms:0,maxMs:0}},
+     journalEnabled:false,eventIds:[],data:[coin]});
+   const source=new HookFormationSources((async()=>Response.json(payload())) as typeof fetch,()=>clock);
+   await source.refresh(settings);
+   assert.equal(source.eligibleSignals(settings).length,1);
+   assert.equal(source.coverage(settings)[0].upstream?.rotationCoverage?.firstCheckCoverage?.notYetChecked,99);
+   clock=now+12000;
+   assert.equal(source.eligibleSignals(settings).length,0,"a delayed response cannot extend the producer snapshot lifetime");
+   await source.refresh(settings);
+   assert.match(Object.values(source.diagnostics())[0],/застарів до отримання/);
+   source.invalidate();
+   generatedAt=clock;observed=99;
+   await source.refresh(settings);
+   assert.equal(source.eligibleSignals(settings).length,1);
+   assert.equal(source.coverage(settings)[0].upstream?.rotationCoverage?.firstCheckCoverage,undefined,"invalid optional telemetry is not trading authority");
+   source.invalidate();clock=now+61000;generatedAt=now+59000;
+   await source.refresh(settings);
+   assert.equal(source.eligibleSignals(settings).length,0);
+   assert.match(Object.values(source.diagnostics())[0],/застарів до отримання/);
+ }finally{keys.forEach((k,i)=>{if(old[i]===undefined)delete process.env[k];else process.env[k]=old[i];});}
+});
