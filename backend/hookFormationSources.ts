@@ -9,6 +9,8 @@ const MAX_AGE = 120_000;
 const REFRESH_MS = 45_000;
 const POLL_MS = 30_000;
 const MIN_REST_AFTER_RESPONSE_MS=15_000;
+export const confirmedRestOnly=()=>process.env.HOOK_CONFIRMED_FEED==="1"&&process.env.HOOK_CONFIRMED_REST_ONLY==="1";
+export const CONFIRMED_REST_POLL_MS=3000;
 type Source = "regular" | "early";
 type Key = { exchange: Exchange; symbol: string; timeframe: string };
 type Row = { symbol: string; until: number; signal: Signal; blocked: boolean; blockReasons: string[] };
@@ -41,7 +43,7 @@ const sameSignal = (a: Signal,b: Signal) =>
   a.status === b.status && a.confidence === b.confidence && a.entryPrice === b.entryPrice &&
   a.stopLoss === b.stopLoss && a.takeProfit === b.takeProfit && a.candleAt === b.candleAt;
 const scope = (exchange: Exchange, timeframe: string, source: Source, minVolumeUsd: number) => [exchange, timeframe, source, minVolumeUsd].join(":");
-const enabled = (settings: Settings, source: Source) => source === "regular" ? settings.hookRegularFormations !== false : settings.hookEarlyFormations === true;
+const enabled = (settings: Settings, source: Source) => source === "regular" ? settings.hookRegularFormations !== false : !confirmedRestOnly() && settings.hookEarlyFormations === true;
 const fresh = (at: unknown, now: number): at is number => typeof at === "number" && Number.isFinite(at) && at <= now + 2000 && now - at <= MAX_AGE;
 
 /** Do not infer eligibility from a ticker, a spot pair, or an unformed result. */
@@ -132,7 +134,7 @@ export function isInsideHookPlan(signal: Signal, price: number) {
 export class HookFormationSources {
   private wake?:HookEntryWake;
   startWake(settings:()=>Settings){
-    if(this.wake)return;
+    if(confirmedRestOnly()||this.wake)return;
     this.wake=new HookEntryWake((exchange,timeframe)=>{
       const s=settings();
       if(s.exchange===exchange&&s.timeframes.includes(timeframe)&&enabled(s,"regular"))
@@ -149,7 +151,7 @@ export class HookFormationSources {
   attachReceiptStore(store:HookReceiptStore){this.receipts=store;}
   receiptDiagnostics(){
     try{return {enabled:!!this.receipts,busy:this.receiptBusy,error:this.receiptError,decisionAuditError:this.decisionAuditError,
-      ...this.receipts?.stats(),decisions:this.receipts?.decisionStats(),wake:this.wake?.stats()};}
+      ...this.receipts?.stats(),decisions:this.receipts?.decisionStats(),transport:confirmedRestOnly()?"rest-only":"legacy",pollMs:confirmedRestOnly()?CONFIRMED_REST_POLL_MS:POLL_MS,wake:this.wake?.stats()??(confirmedRestOnly()?{enabled:false,connected:false}:undefined)};}
     catch{return {enabled:!!this.receipts,error:"Не вдалося прочитати локальний журнал h00k"};}
   }
   recordEntryDecision(signal:Signal,mode:"paper"|"live",state:"opened"|"pending"|"skipped",reason:string){
@@ -221,11 +223,12 @@ export class HookFormationSources {
     if (existing) return existing;
     if (this.now() < (this.retryAt.get(key) ?? 0)) return Promise.resolve();
     const cached = this.snapshots.get(key);
+    const restOnly=confirmedRestOnly()&&source==="regular";
     if(cached&&this.now()>=cached.checkedAt){
       // Only a proven rotating endpoint is cheap/cache-only. Legacy scans keep
       // the original throttling. Do not bypass error backoff or concurrent jobs.
       const fast=!!cached.upstream?.rotationCoverage&&(wake||!this.snapshotActive(cached,timeframe,this.now()));
-      const poll=fast?5000:POLL_MS,rest=fast?5000:MIN_REST_AFTER_RESPONSE_MS;
+      const poll=restOnly?CONFIRMED_REST_POLL_MS:fast?5000:POLL_MS,rest=restOnly?CONFIRMED_REST_POLL_MS:fast?5000:MIN_REST_AFTER_RESPONSE_MS;
       if(this.now()<Math.max(cached.startedAt+poll,cached.checkedAt+rest))return Promise.resolve();
     }
     const generation = this.generation;
@@ -244,7 +247,8 @@ export class HookFormationSources {
           // Opt-in until the matching h00k server endpoint is deployed and verified.
           // Never fall back silently on a version/scope mismatch.
           const confirmedFeed = process.env.HOOK_CONFIRMED_FEED === "1";
-          const body=await this.request((confirmedFeed ? "/api/formations/confirmed-entries?" : "/api/screener/scan?") + query,confirmedFeed?{headers:this.receiptHeader()}:{});
+          if(restOnly)query.set("cacheOnly","1");
+          const body=await this.request((confirmedFeed ? "/api/formations/confirmed-entries?" : "/api/screener/scan?") + query,confirmedFeed?{headers:this.receiptHeader()}: {},restOnly?8000:45000);
           if (confirmedFeed) {
             const s=body.scope, at=this.now();
             if(body.version!==1 || s?.exchange!==exchange || s?.timeframe!==timeframe ||
@@ -259,6 +263,7 @@ export class HookFormationSources {
               throw new Error("Некоректні лічильники покриття h00k");
             upstream={scannedCoins:body.scannedCoins,scannedPatterns:body.scannedPatterns,confirmedCount:body.confirmedCount,candidateLimit:body.candidateLimit};
             const rotation=body.rotationCoverage;
+            if(restOnly&&(body.cacheOnly!==true||!rotation))throw new Error("h00k не підтвердив спільний кеш формацій");
             if(rotation!==undefined){
               const count=(n:unknown)=>typeof n==="number"&&Number.isSafeInteger(n)&&n>=0&&n<=body.candidateLimit;
               const timestamp=(n:unknown)=>typeof n==="number"&&Number.isSafeInteger(n)&&n>0&&n<=at+2000;
@@ -371,7 +376,7 @@ export class HookFormationSources {
         const failures = connection.consecutiveFailures + 1;
         this.connections.set(key, {...connection,consecutiveFailures:failures,lastResponseMs:Math.max(0,failedAt-started)});
         // Retry independently by scope, with bounded backoff; never reuse a failed allowlist.
-        this.retryAt.set(key,Math.max(failedAt+15_000*2**Math.min(2,failures-1),error instanceof HookHttpError ? error.retryAt??0 : 0));
+        this.retryAt.set(key,Math.max(failedAt+(restOnly?3000:15000)*2**Math.min(2,failures-1),error instanceof HookHttpError ? error.retryAt??0 : 0));
         this.errors.set(key, error instanceof Error ? (error.name==="TimeoutError" || error.name==="AbortError" ? "Час очікування API h00k вичерпано" : error.message.slice(0,200)) : "Джерело недоступне");
         while (this.errors.size>24) this.errors.delete(this.errors.keys().next().value!);
         while (this.retryAt.size>24) this.retryAt.delete(this.retryAt.keys().next().value!);
@@ -391,7 +396,7 @@ export class HookFormationSources {
     void this.flushReceipts();
   }
   private snapshotActive(snapshot:Snapshot|undefined,timeframe:string,now:number):snapshot is Snapshot{
-    if(!snapshot||now<snapshot.checkedAt||now-snapshot.checkedAt>=REFRESH_MS)return false;
+    if(!snapshot||now<snapshot.checkedAt||now-snapshot.checkedAt>=(confirmedRestOnly()?12000:REFRESH_MS))return false;
     const rotation=snapshot.upstream?.rotationCoverage;
     if(rotation){
       const interval=tfMs(timeframe);
