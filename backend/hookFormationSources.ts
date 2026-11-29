@@ -22,7 +22,8 @@ function retryAfter(value:string|null,now:number):number|null {
   return Number.isFinite(at) && at>now ? Math.min(at,now+300_000) : null;
 }
 type Connection = { lastAttemptAt: number; lastSuccessAt: number | null; consecutiveFailures: number; lastResponseMs: number | null };
-type Snapshot = { rejected: Rejections; rows: Map<string, Row>; startedAt: number; checkedAt: number; receivedCoins: number; receivedPatterns: number; responseMs: number };
+type UpstreamSummary={scannedCoins:number;scannedPatterns:number;confirmedCount:number;candidateLimit:number;diagnostics?:{passed:number;confirmed:number;breakoutConfirmed:number;statuses:Rejections;rejectionCounts:Rejections}};
+type Snapshot = { upstream?:UpstreamSummary; rejected: Rejections; rows: Map<string, Row>; startedAt: number; checkedAt: number; receivedCoins: number; receivedPatterns: number; responseMs: number };
 const TYPES: Record<string,string> = {
   double_top:"Double Top", double_bottom:"Double Bottom", asc_triangle:"Ascending Triangle",
   desc_triangle:"Descending Triangle", bull_flag:"Bull Flag", bear_flag:"Bear Flag",
@@ -230,6 +231,7 @@ export class HookFormationSources {
       try {
         let data: unknown;
         let receivedEventIds:string[]=[];
+        let upstream:UpstreamSummary|undefined;
         if (source === "regular") {
           const query = new URLSearchParams({exchange, timeframe, marketType:"futures", minVolume:String(minVolumeUsd)});
           // Opt-in until the matching h00k server endpoint is deployed and verified.
@@ -244,6 +246,21 @@ export class HookFormationSources {
               !Array.isArray(body.data) || !Number.isSafeInteger(body.confirmedCount) ||
               body.confirmedCount!==body.data.reduce((n:number,c:any)=>n+(Array.isArray(c?.formations)?c.formations.length:0),0))
               throw new Error("Некоректна версія, область або час каналу підтверджених входів");
+            const counts=[body.scannedCoins,body.scannedPatterns,body.confirmedCount,body.candidateLimit];
+            if(counts.some(n=>!Number.isSafeInteger(n)||n<0)||body.scannedCoins>body.candidateLimit||
+              body.data.length>body.scannedCoins||body.confirmedCount>body.scannedPatterns)
+              throw new Error("Некоректні лічильники покриття h00k");
+            upstream={scannedCoins:body.scannedCoins,scannedPatterns:body.scannedPatterns,confirmedCount:body.confirmedCount,candidateLimit:body.candidateLimit};
+            const d=body.scanDiagnostics;
+            if(d!==undefined){
+              const validCount=(n:unknown)=>typeof n==="number"&&Number.isSafeInteger(n)&&n>=0&&n<=body.scannedPatterns;
+              const validMap=(m:unknown):m is Rejections=>!!m&&typeof m==="object"&&!Array.isArray(m)&&
+                Object.entries(m).length<=30&&Object.entries(m).every(([k,v])=>k.length<=180&&validCount(v));
+              if(!validCount(d?.passed)||!validCount(d?.confirmed)||!validCount(d?.breakoutConfirmed)||
+                !validMap(d?.statuses)||!validMap(d?.rejectionCounts))throw new Error("Некоректна діагностика h00k");
+              upstream.diagnostics={passed:d.passed,confirmed:d.confirmed,breakoutConfirmed:d.breakoutConfirmed,
+                statuses:d.statuses,rejectionCounts:d.rejectionCounts};
+            }
             if(body.journalEnabled===true){
               if(!this.receipts)throw new Error("Не налаштовано журнал отримання входів h00k");
               const expected=new Set<string>();
@@ -313,7 +330,7 @@ export class HookFormationSources {
         },0);
         // Durable receipt records prove transport, not eligibility or order execution.
         if(receivedEventIds.length)this.receipts!.receive(receivedEventIds,now);
-        this.snapshots.set(key, {rejected,rows,startedAt:started,checkedAt:now,receivedCoins:list.length,receivedPatterns,responseMs:Math.max(0,now-started)});
+        this.snapshots.set(key, {upstream,rejected,rows,startedAt:started,checkedAt:now,receivedCoins:list.length,receivedPatterns,responseMs:Math.max(0,now-started)});
         // Bound the number of snapshots even when callers change filters without invalidating.
         while (this.snapshots.size>24) this.snapshots.delete(this.snapshots.keys().next().value!);
         this.connections.set(key, {...connection,lastSuccessAt:now,consecutiveFailures:0,lastResponseMs:Math.max(0,now-started)});
@@ -419,7 +436,7 @@ export class HookFormationSources {
         else if(!signalAllowsEntry(row.signal,settings,now)) add("Перевищено максимальний вік сигналу або рання формація");
       }
       return {lastAttemptAt:connection?.lastAttemptAt??null,lastSuccessAt:connection?.lastSuccessAt??null,consecutiveFailures:connection?.consecutiveFailures??0,lastResponseMs:connection?.lastResponseMs??null,nextRetryAt:this.retryAt.get(key)??null,rejectionCounts,key,timeframe,source,supported,checkedAt:snapshot?.checkedAt??null,responseMs:snapshot?.responseMs??null,
-        refreshing:this.jobs.has(key),fresh:active,receivedCoins:snapshot?.receivedCoins??null,
+        upstream:active?snapshot?.upstream??null:null,refreshing:this.jobs.has(key),fresh:active,receivedCoins:snapshot?.receivedCoins??null,
         receivedPatterns:snapshot?.receivedPatterns??null,validPatterns:rows.length,
         visiblePatterns:rows.filter(row=>formationIsVisible(row.signal,settings,now)).length,
         eligiblePatterns:rows.filter(row=>!row.blocked && signalAllowsEntry(row.signal,settings,now)).length,
