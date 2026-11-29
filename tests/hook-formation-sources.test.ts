@@ -187,7 +187,9 @@ test("REST-only mode polls cached confirmations at three seconds, suppresses ear
   const source=new HookFormationSources((async(input)=>{requests.push(String(input));return Response.json(payload());}) as typeof fetch,()=>clock);
   const s={...settings,hookEarlyFormations:true};
   source.startWake(()=>s);
-  assert.deepEqual(source.receiptDiagnostics().wake,{enabled:false,connected:false});
+  const diagnostics=source.receiptDiagnostics();
+  assert.ok('wake' in diagnostics);
+  assert.deepEqual(diagnostics.wake,{enabled:false,connected:false});
   await source.refresh(s);
   assert.equal(requests.length,1);
   assert.match(requests[0],/confirmed-entries\?/);
