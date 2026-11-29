@@ -30,3 +30,19 @@ signals, database restart, partial ACK, malformed response, service outage, WS r
 paper-mode position creation and reason for refusal. Actual 72h recall and performance require
 a measurement period on both deployments. No full-market guarantee: the producer still scans
 its bounded universe. Restore the previous release and disable the new flags if integration fails.
+
+## Rotating producer mode
+
+When the producer uses HOOK_CONFIRMED_ROTATING_SCAN=1, match its configured exchange,
+timeframes and minimum volume. The bot detects rotation from the validated response metadata.
+No new bot-side scanner, leverage changes or risk changes are introduced.
+The last usable snapshot must refer to the current latest closed candle. The bot immediately
+expires it when the next candle closes; it will not execute old rows while the producer warms up.
+WebSocket hints or an expired rotating snapshot allow refresh at a minimum 5s interval, only
+after a cache-only rotation response was verified. Legacy endpoint polling remains throttled.
+HTTP errors retain independent backoff and in-flight jobs remain coalesced.
+
+Read scanner.sourceCoverage[].upstream.rotationCoverage to compare the eligible catalog
+with actual latest-close checks. Never interpret an empty current snapshot as proof of zero
+opportunities in unscanned instruments. Rotation is bounded and cannot guarantee full
+per-minute coverage; test the selected markets under VPS load before live use.
