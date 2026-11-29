@@ -9,7 +9,7 @@ const MAX_AGE = 120_000;
 const REFRESH_MS = 45_000;
 const POLL_MS = 30_000;
 const MIN_REST_AFTER_RESPONSE_MS=15_000;
-export const confirmedRestOnly=()=>process.env.HOOK_CONFIRMED_FEED==="1"&&process.env.HOOK_CONFIRMED_REST_ONLY==="1";
+export const confirmedRestOnly=()=>process.env.HOOK_CONFIRMED_REST_ONLY==="1";
 export const CONFIRMED_REST_POLL_MS=3000;
 type Source = "regular" | "early";
 type Key = { exchange: Exchange; symbol: string; timeframe: string };
@@ -24,10 +24,11 @@ function retryAfter(value:string|null,now:number):number|null {
   return Number.isFinite(at) && at>now ? Math.min(at,now+300_000) : null;
 }
 type Connection = { lastAttemptAt: number; lastSuccessAt: number | null; consecutiveFailures: number; lastResponseMs: number | null };
-type RotationCoverage={universe:number;checkedLatestClose:number;attemptedSinceClose:number;neverChecked:number;
+type FirstCheckCoverage={windowMs:number;windowElapsed:boolean;observed:number;checkedWithinWindow:number;checkedAfterWindow:number;notYetChecked:number;missedWindow:number|null;p50Ms:number|null;p95Ms:number|null;maxMs:number|null};
+type RotationCoverage={firstCheckCoverage?:FirstCheckCoverage;universe:number;checkedLatestClose:number;attemptedSinceClose:number;neverChecked:number;
   latestCloseAt:number;catalogAt:number;lastAttemptAt:number|null;lastCompletedAt:number|null;freshRows:number;batchBudget:number};
 type UpstreamSummary={rotationCoverage?:RotationCoverage;scannedCoins:number;scannedPatterns:number;confirmedCount:number;candidateLimit:number;diagnostics?:{passed:number;confirmed:number;breakoutConfirmed:number;statuses:Rejections;rejectionCounts:Rejections}};
-type Snapshot = { upstream?:UpstreamSummary; rejected: Rejections; rows: Map<string, Row>; startedAt: number; checkedAt: number; receivedCoins: number; receivedPatterns: number; responseMs: number };
+type Snapshot = { generatedAt?:number; upstream?:UpstreamSummary; rejected: Rejections; rows: Map<string, Row>; startedAt: number; checkedAt: number; receivedCoins: number; receivedPatterns: number; responseMs: number };
 const TYPES: Record<string,string> = {
   double_top:"Double Top", double_bottom:"Double Bottom", asc_triangle:"Ascending Triangle",
   desc_triangle:"Descending Triangle", bull_flag:"Bull Flag", bear_flag:"Bear Flag",
@@ -242,11 +243,13 @@ export class HookFormationSources {
         let data: unknown;
         let receivedEventIds:string[]=[];
         let upstream:UpstreamSummary|undefined;
+        let generatedAt:number|undefined;
         if (source === "regular") {
           const query = new URLSearchParams({exchange, timeframe, marketType:"futures", minVolume:String(minVolumeUsd)});
           // Opt-in until the matching h00k server endpoint is deployed and verified.
           // Never fall back silently on a version/scope mismatch.
           const confirmedFeed = process.env.HOOK_CONFIRMED_FEED === "1";
+          if(restOnly&&!confirmedFeed)throw new Error("REST-only: канал підтверджених входів h00k вимкнено");
           if(restOnly)query.set("cacheOnly","1");
           const body=await this.request((confirmedFeed ? "/api/formations/confirmed-entries?" : "/api/screener/scan?") + query,confirmedFeed?{headers:this.receiptHeader()}: {},restOnly?8000:45000);
           if (confirmedFeed) {
@@ -257,6 +260,9 @@ export class HookFormationSources {
               !Array.isArray(body.data) || !Number.isSafeInteger(body.confirmedCount) ||
               body.confirmedCount!==body.data.reduce((n:number,c:any)=>n+(Array.isArray(c?.formations)?c.formations.length:0),0))
               throw new Error("Некоректна версія, область або час каналу підтверджених входів");
+            generatedAt=body.generatedAt;
+            if(restOnly&&(at-body.generatedAt>=12000||Math.floor(at/tfMs(timeframe))!==Math.floor(body.generatedAt/tfMs(timeframe))))
+              throw new Error("REST-only: знімок формацій застарів до отримання");
             const counts=[body.scannedCoins,body.scannedPatterns,body.confirmedCount,body.candidateLimit];
             if(counts.some(n=>!Number.isSafeInteger(n)||n<0)||body.scannedCoins>body.candidateLimit||
               body.data.length>body.scannedCoins||body.confirmedCount>body.scannedPatterns)
@@ -280,6 +286,20 @@ export class HookFormationSources {
                 attemptedSinceClose:rotation.attemptedSinceClose,neverChecked:rotation.neverChecked,
                 latestCloseAt:rotation.latestCloseAt,catalogAt:rotation.catalogAt,lastAttemptAt:rotation.lastAttemptAt,
                 lastCompletedAt:rotation.lastCompletedAt,freshRows:rotation.freshRows,batchBudget:rotation.batchBudget};
+              // Optional measurement only: malformed telemetry is discarded, not
+              // interpreted as permission to enter or a reason to alter risk.
+              const f=rotation.firstCheckCoverage;
+              if(f&&f.windowMs===180000&&typeof f.windowElapsed==="boolean"&&
+                [f.observed,f.checkedWithinWindow,f.checkedAfterWindow,f.notYetChecked].every(count)&&
+                f.observed===f.checkedWithinWindow+f.checkedAfterWindow&&f.observed+f.notYetChecked===rotation.universe&&
+                f.missedWindow===(f.windowElapsed?rotation.universe-f.checkedWithinWindow:null)&&
+                (f.observed===0?[f.p50Ms,f.p95Ms,f.maxMs].every(v=>v===null):
+                  [f.p50Ms,f.p95Ms,f.maxMs].every(v=>Number.isSafeInteger(v)&&v>=0&&v<=Math.max(0,body.generatedAt-rotation.latestCloseAt))&&
+                  f.p50Ms<=f.p95Ms&&f.p95Ms<=f.maxMs)){
+                upstream.rotationCoverage.firstCheckCoverage={windowMs:f.windowMs,windowElapsed:f.windowElapsed,
+                  observed:f.observed,checkedWithinWindow:f.checkedWithinWindow,checkedAfterWindow:f.checkedAfterWindow,
+                  notYetChecked:f.notYetChecked,missedWindow:f.missedWindow,p50Ms:f.p50Ms,p95Ms:f.p95Ms,maxMs:f.maxMs};
+              }
             }
             const d=body.scanDiagnostics;
             if(d!==undefined){
@@ -360,7 +380,7 @@ export class HookFormationSources {
         },0);
         // Durable receipt records prove transport, not eligibility or order execution.
         if(receivedEventIds.length)this.receipts!.receive(receivedEventIds,now);
-        this.snapshots.set(key, {upstream,rejected,rows,startedAt:started,checkedAt:now,receivedCoins:list.length,receivedPatterns,responseMs:Math.max(0,now-started)});
+        this.snapshots.set(key, {generatedAt,upstream,rejected,rows,startedAt:started,checkedAt:now,receivedCoins:list.length,receivedPatterns,responseMs:Math.max(0,now-started)});
         // Bound the number of snapshots even when callers change filters without invalidating.
         while (this.snapshots.size>24) this.snapshots.delete(this.snapshots.keys().next().value!);
         this.connections.set(key, {...connection,lastSuccessAt:now,consecutiveFailures:0,lastResponseMs:Math.max(0,now-started)});
@@ -397,6 +417,7 @@ export class HookFormationSources {
   }
   private snapshotActive(snapshot:Snapshot|undefined,timeframe:string,now:number):snapshot is Snapshot{
     if(!snapshot||now<snapshot.checkedAt||now-snapshot.checkedAt>=(confirmedRestOnly()?12000:REFRESH_MS))return false;
+    if(confirmedRestOnly()&&(snapshot.generatedAt===undefined||now-snapshot.generatedAt>=12000))return false;
     const rotation=snapshot.upstream?.rotationCoverage;
     if(rotation){
       const interval=tfMs(timeframe);
