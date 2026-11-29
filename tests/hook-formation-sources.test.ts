@@ -33,7 +33,7 @@ test("exact identity; same coin cannot authorize a different type or old signal"
   clock+=45000;assert.equal(source.allowsEntry(s,settings),false);
   data=[{...coin,formations:[{...pattern,validation:{...validation,passed:false}}]}];await source.refresh(settings);
   assert.equal(source.signals(settings).length,0);assert.equal(source.allowsEntry(s,settings),false);
-  const watching=source.signals({...settings,confirmedOnly:false})[0];assert.equal(watching.status,"watching");assert.ok(source.allowsEntry(watching,{...settings,confirmedOnly:false}));
+  const watching=source.signals({...settings,confirmedOnly:false})[0];assert.equal(watching.status,"watching");assert.equal(source.allowsEntry(watching,{...settings,confirmedOnly:false}),false);
   clock+=45000;fail=true;await source.refresh(settings);assert.equal(source.allows(key,settings),false);
 });
 test("early is opt-in, unscored and never invents confirmation",async()=>{
