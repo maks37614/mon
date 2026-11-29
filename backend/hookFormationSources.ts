@@ -228,7 +228,7 @@ export class HookFormationSources {
       // Only a proven rotating endpoint is cheap/cache-only. Legacy scans keep
       // the original throttling. Do not bypass error backoff or concurrent jobs.
       const fast=!!cached.upstream?.rotationCoverage&&(wake||!this.snapshotActive(cached,timeframe,this.now()));
-      const poll=restOnly?CONFIRMED_REST_POLL_MS:fast?5000:POLL_MS,rest=restOnly?CONFIRMED_REST_POLL_MS:fast?5000:MIN_REST_AFTER_RESPONSE_MS;
+      const poll=restOnly?CONFIRMED_REST_POLL_MS:fast?5000:POLL_MS,rest=restOnly?1000:fast?5000:MIN_REST_AFTER_RESPONSE_MS;
       if(this.now()<Math.max(cached.startedAt+poll,cached.checkedAt+rest))return Promise.resolve();
     }
     const generation = this.generation;
