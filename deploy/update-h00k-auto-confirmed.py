@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Stage a verified paper-only update of the existing standalone h00k-auto container."""
-import argparse, datetime, http.client, json, os, pathlib, socket, subprocess, time, urllib.parse
+import argparse, datetime, fcntl, http.client, json, os, pathlib, socket, subprocess, time, urllib.parse
 
 NAME="h00k-auto"
 def run(*args,**kw): return subprocess.check_output(args,text=True,**kw).strip()
@@ -23,7 +23,7 @@ def api(method,path,body=None):
 
 def paper_guard():
     # Read-only SQLite: never print keys, credentials, positions or settings JSON.
-    run("docker","exec",NAME,"node","-e",r"""
+    return json.loads(run("docker","exec",NAME,"node","-e",r"""
 const {DatabaseSync}=require('node:sqlite');
 const path=require('node:path');
 const db=new DatabaseSync(path.join(process.env.DATA_DIR||'/data','mon.sqlite'),{readOnly:true});
@@ -35,7 +35,7 @@ for(const m of ['paper','live']){
  if(b.positions?.length||b.pending?.length)throw Error('Open positions or pending orders: update refused');
 }
 console.log(JSON.stringify({exchange:s.exchange||'binance',timeframes:s.timeframes||['1m'],minVolume:s.hookMinVolumeUsd||0}));
-""")
+"""))
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("--image",required=True)
@@ -43,6 +43,8 @@ def main():
     p.add_argument("--apply",action="store_true")
     a=p.parse_args()
     if os.geteuid()!=0: fail("Run as root")
+    lock=open("/run/lock/h00k-auto-confirmed-update.lock","w")
+    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     token=pathlib.Path(a.token_file).read_text().strip()
     if len(token)<32 or any(c.isspace() for c in token): fail("Invalid service token")
     old=inspect(NAME)
@@ -62,17 +64,20 @@ def main():
     networks=old["NetworkSettings"]["Networks"]
     if len(networks)!=1 or host.get("NetworkMode") not in ("default","bridge",*networks): fail("Unsupported network topology")
     if any(v.get("IPAMConfig") or v.get("Links") for v in networks.values()): fail("Static addresses or links require manual update")
-    paper_guard()
+    scope=paper_guard()
+    if scope["exchange"] not in ("binance","bybit") or not scope["timeframes"] or any(tf not in ("1m","5m","15m","1h","4h","1d") for tf in scope["timeframes"]): fail("Unsupported current bot scope")
     run("docker","image","inspect",a.image)
     # Confirm the new producer from inside the candidate image; secret passed via stdin.
     code="""let t='';process.stdin.on('data',c=>t+=c);process.stdin.on('end',async()=>{try{
-const u='https://h00k.top/api/formations/confirmed-entries?exchange=binance&marketType=futures&timeframe=1m&minVolume=0';
-const r=await fetch(u,{headers:{Authorization:'Bearer '+t.trim()},signal:AbortSignal.timeout(45000),redirect:'error'});
-const b=await r.json();if(!r.ok||b.success!==true||b.version!==1||b.journalEnabled!==true||!Array.isArray(b.data))throw Error('Feed not ready');
+const {token,scope}=JSON.parse(t);
+for(const timeframe of scope.timeframes){
+const q=new URLSearchParams({exchange:scope.exchange,marketType:'futures',timeframe,minVolume:String(scope.minVolume)});
+const r=await fetch('https://h00k.top/api/formations/confirmed-entries?'+q,{headers:{Authorization:'Bearer '+token},signal:AbortSignal.timeout(45000),redirect:'error'});
+const b=await r.json();if(!r.ok||b.success!==true||b.version!==1||b.journalEnabled!==true||!Array.isArray(b.data)||b.scope?.exchange!==scope.exchange||b.scope?.timeframe!==timeframe||b.scope?.minVolumeUsd!==scope.minVolume||b.scope?.marketType!=='futures'||!b.rotationCoverage)throw Error('Feed not ready for requested scope');
+}
 console.log('Confirmed feed ready');
 }catch(e){console.error('Confirmed feed preflight failed');process.exitCode=1}})"""
-    # Scope check above is for the documented default producer configuration.
-    run("docker","run","--rm","-i","--entrypoint","node",a.image,"-e",code,input=token)
+    run("docker","run","--rm","-i","--entrypoint","node",a.image,"-e",code,input=json.dumps({"token":token,"scope":scope}))
     print("Preflight OK: existing paper bot, persistent mount, candidate image and confirmed feed.")
     if not a.apply:
         print("Dry run only; add --apply to replace the container.")
@@ -85,6 +90,7 @@ console.log('Confirmed feed ready');
     oldname=NAME+"-preupdate-"+stamp
     # Retain exact image reference, env, mounts, restart policy and resource limits.
     config["Image"]=a.image
+    config["Hostname"]=""
     config["Env"]=[k+"="+v for k,v in {**env,"HOOK_CONFIRMED_FEED":"1","HOOK_CONFIRMED_JOURNAL":"1","HOOK_CONFIRMED_WS":"1","HOOK_CONFIRMED_TOKEN":token,"ENABLE_LIVE_TRADING":"false"}.items()]
     # Preserve anonymous volume identity explicitly; never create a fresh /data.
     represented={m.get("Target") for m in (host.get("Mounts") or [])}
@@ -100,7 +106,7 @@ console.log('Confirmed feed ready');
     endpoint={k:{"Aliases":[v for v in (n.get("Aliases") or []) if v not in (old["Id"],old["Id"][:12])]} for k,n in networks.items() if k!="bridge"}
     stopped=renamed=created=False
     try:
-        paper_guard()
+        if paper_guard()!=scope: fail("Bot source settings changed since preflight")
         run("docker","stop",NAME);stopped=True
         run("tar","-C",mount[0]["Source"],"-czpf",str(backup/"data.tar.gz"),".")
         os.chmod(backup/"data.tar.gz",0o600)
