@@ -10,7 +10,8 @@ import { Store } from "./backend/store";
 import { Auth, Vault, safeEqual } from "./backend/security";
 import { MarketData } from "./backend/market";
 import { Scanner } from "./backend/scanner";
-import { HookFormationSources } from "./backend/hookFormationSources";
+import { HookFormationSources, confirmedRestOnly } from "./backend/hookFormationSources";
+import { HookReceiptStore } from "./backend/hookReceiptStore";
 import { Trading } from "./backend/trading";
 import { ExchangeGateway, exchangeError } from "./backend/exchange";
 import { DEFAULT_SETTINGS, type Exchange } from "./backend/config";
@@ -53,6 +54,11 @@ export function createApplication(options: Options) {
     throw new Error("CRON_SECRET має містити щонайменше 32 випадкові символи");
   const store = new Store(options.directory),
     vault = new Vault(store, options.encryptionKey);
+  // Production receipt mode is explicitly opt-in and uses a shared service token.
+  if(options.formationSources && process.env.HOOK_CONFIRMED_FEED==="1" && process.env.HOOK_CONFIRMED_JOURNAL==="1"){
+    if((process.env.HOOK_CONFIRMED_TOKEN?.length??0)<32)throw new Error("Налаштуйте токен каналу h00k (мінімум 32 символи)");
+    options.formationSources.attachReceiptStore(new HookReceiptStore(store));
+  }
   const market = new MarketData(
     () => store.get("settings", DEFAULT_SETTINGS),
     options.fetcher,
@@ -293,7 +299,8 @@ export function createApplication(options: Options) {
       if (options.formationSources) {
         const refresh = () => void options.formationSources!.refresh(trading.settings());
         refresh();
-        sourceTimer = setInterval(refresh, 15_000);
+        options.formationSources.startWake(()=>trading.settings());
+        sourceTimer = setInterval(refresh, confirmedRestOnly()?1000:15_000);
       }
       trading.start();
       if (options.schedulerMode === "internal")
@@ -302,6 +309,7 @@ export function createApplication(options: Options) {
     async stop() {
       if (scheduler) clearInterval(scheduler);
       if (sourceTimer) clearInterval(sourceTimer);
+      options.formationSources?.stopWake();
       options.formationSources?.invalidate();
       await trading.stop();
       if (scanner.task) await scanner.task;

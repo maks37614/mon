@@ -33,7 +33,7 @@ test("exact identity; same coin cannot authorize a different type or old signal"
   clock+=45000;assert.equal(source.allowsEntry(s,settings),false);
   data=[{...coin,formations:[{...pattern,validation:{...validation,passed:false}}]}];await source.refresh(settings);
   assert.equal(source.signals(settings).length,0);assert.equal(source.allowsEntry(s,settings),false);
-  const watching=source.signals({...settings,confirmedOnly:false})[0];assert.equal(watching.status,"watching");assert.ok(source.allowsEntry(watching,{...settings,confirmedOnly:false}));
+  const watching=source.signals({...settings,confirmedOnly:false})[0];assert.equal(watching.status,"watching");assert.equal(source.allowsEntry(watching,{...settings,confirmedOnly:false}),false);
   clock+=45000;fail=true;await source.refresh(settings);assert.equal(source.allows(key,settings),false);
 });
 test("early is opt-in, unscored and never invents confirmation",async()=>{
@@ -121,4 +121,131 @@ test("source invalidation aborts old network requests",async()=>{
  const source=new HookFormationSources(((_url,init)=>{signal=init?.signal??undefined;return new Promise<Response>(r=>{release=r;});}) as typeof fetch,()=>now);
  const pending=source.refresh(settings);source.invalidate();assert.equal(signal?.aborted,true);
  release(Response.json({success:true,data:[coin]}));await pending;assert.equal(source.eligibleSignals(settings).length,0);
+});
+
+test("confirmed feed reports upstream coverage and fails closed on inconsistent counters",async()=>{
+  const previous=process.env.HOOK_CONFIRMED_FEED;
+  process.env.HOOK_CONFIRMED_FEED="1";
+  try{
+    const payload={success:true,version:1,scope:{exchange:"binance",marketType:"futures",timeframe:"1m",minVolumeUsd:0},
+      generatedAt:now,scannedCoins:75,scannedPatterns:20,candidateLimit:75,count:1,confirmedCount:1,
+      scanDiagnostics:{passed:1,confirmed:1,breakoutConfirmed:3,statuses:{breakout:3,forming:17},rejectionCounts:{"R:R нижче мінімуму":10}},
+      journalEnabled:false,eventIds:[],data:[coin]};
+    let response=payload,request="";
+    const source=new HookFormationSources((async(input)=>{request=String(input);return Response.json(response);}) as typeof fetch,()=>now);
+    await source.refresh(settings);
+    assert.match(request,/confirmed-entries\?/);
+    assert.equal(source.eligibleSignals(settings).length,1);
+    assert.equal(source.coverage(settings)[0].upstream?.scannedCoins,75);
+    assert.equal(source.coverage(settings)[0].upstream?.diagnostics?.rejectionCounts["R:R нижче мінімуму"],10);
+    source.invalidate();
+    response={...payload,scannedPatterns:0};
+    await source.refresh(settings);
+    assert.equal(source.eligibleSignals(settings).length,0);
+    assert.match(Object.values(source.diagnostics())[0],/лічильники/);
+  }finally{if(previous===undefined)delete process.env.HOOK_CONFIRMED_FEED;else process.env.HOOK_CONFIRMED_FEED=previous;}
+});
+
+test("rotating feed distinguishes full catalog from fresh checks and expires on candle boundary",async()=>{
+  const previous=process.env.HOOK_CONFIRMED_FEED;
+  process.env.HOOK_CONFIRMED_FEED="1";
+  try{
+    let clock=now+59000,requests=0;
+    const initial={success:true,version:1,scope:{exchange:"binance",marketType:"futures",timeframe:"1m",minVolumeUsd:0},
+      generatedAt:clock,scannedCoins:1,scannedPatterns:1,candidateLimit:100,count:1,confirmedCount:1,
+      rotationCoverage:{universe:100,checkedLatestClose:1,attemptedSinceClose:1,neverChecked:99,latestCloseAt:now,
+        catalogAt:now,lastAttemptAt:now,lastCompletedAt:now,freshRows:1,batchBudget:75},
+      journalEnabled:false,eventIds:[],data:[coin]};
+    let payload=initial;
+    const source=new HookFormationSources((async()=>{requests++;return Response.json(payload);}) as typeof fetch,()=>clock);
+    await source.refresh(settings);
+    assert.equal(source.eligibleSignals(settings).length,1);
+    assert.equal(source.coverage(settings)[0].upstream?.rotationCoverage?.universe,100);
+    clock=now+61000;
+    assert.equal(source.eligibleSignals(settings).length,0);
+    assert.equal(source.coverage(settings)[0].fresh,false);
+    clock=now+65000;
+    payload={...initial,generatedAt:clock,rotationCoverage:{...initial.rotationCoverage,latestCloseAt:now+60000,
+      checkedLatestClose:0,freshRows:1}};
+    await source.refresh(settings);
+    assert.equal(requests,2);
+    assert.equal(source.eligibleSignals(settings).length,0);
+    assert.match(Object.values(source.diagnostics())[0],/покриття ротації/);
+  }finally{if(previous===undefined)delete process.env.HOOK_CONFIRMED_FEED;else process.env.HOOK_CONFIRMED_FEED=previous;}
+});
+
+test("REST-only mode polls cached confirmations at three seconds, suppresses early and wake sources",async()=>{
+ const keys=["HOOK_CONFIRMED_FEED","HOOK_CONFIRMED_REST_ONLY","HOOK_CONFIRMED_WS"] as const;
+ const old=keys.map(k=>process.env[k]);keys.forEach(k=>process.env[k]="1");
+ try{
+  let clock=now,requests:string[]=[],cacheOnly=true;
+  const payload=()=>({success:true,version:1,cacheOnly,scope:{exchange:"binance",marketType:"futures",timeframe:"1m",minVolumeUsd:0},
+    generatedAt:clock,scannedCoins:1,scannedPatterns:1,candidateLimit:100,count:1,confirmedCount:1,
+    rotationCoverage:{universe:100,checkedLatestClose:1,attemptedSinceClose:1,neverChecked:99,latestCloseAt:now,
+      catalogAt:now,lastAttemptAt:now,lastCompletedAt:now,freshRows:1,batchBudget:75},
+    journalEnabled:false,eventIds:[],data:[coin]});
+  const source=new HookFormationSources((async(input)=>{requests.push(String(input));return Response.json(payload());}) as typeof fetch,()=>clock);
+  const s={...settings,hookEarlyFormations:true};
+  source.startWake(()=>s);
+  const diagnostics=source.receiptDiagnostics();
+  assert.ok('wake' in diagnostics);
+  assert.deepEqual(diagnostics.wake,{enabled:false,connected:false});
+  await source.refresh(s);
+  assert.equal(requests.length,1);
+  assert.match(requests[0],/confirmed-entries\?/);
+  assert.match(requests[0],/cacheOnly=1/);
+  assert.equal(source.eligibleSignals(s).length,1);
+  assert.equal(source.coverage(s).length,1);
+  clock+=2999;await source.refresh(s);assert.equal(requests.length,1);
+  clock+=1;await source.refresh(s);assert.equal(requests.length,2);
+  cacheOnly=false;clock+=3000;await source.refresh(s);
+  assert.equal(source.eligibleSignals(s).length,0);
+  assert.match(Object.values(source.diagnostics())[0],/спільний кеш/);
+ }finally{keys.forEach((k,i)=>{if(old[i]===undefined)delete process.env[k];else process.env[k]=old[i];});}
+});
+
+test("REST-only misconfiguration never falls back to ordinary or early scanning",async()=>{
+ const keys=["HOOK_CONFIRMED_FEED","HOOK_CONFIRMED_REST_ONLY","HOOK_CONFIRMED_WS"] as const;
+ const old=keys.map(k=>process.env[k]);process.env.HOOK_CONFIRMED_FEED="0";process.env.HOOK_CONFIRMED_REST_ONLY="1";process.env.HOOK_CONFIRMED_WS="1";
+ try{
+   let requests=0;
+   const source=new HookFormationSources((async()=>{requests++;return Response.json({success:true,data:[coin]});}) as typeof fetch,()=>now);
+   const s={...settings,hookEarlyFormations:true};
+   source.startWake(()=>s);
+   await source.refresh(s);
+   assert.equal(requests,0);
+   assert.equal(source.eligibleSignals(s).length,0);
+   assert.match(Object.values(source.diagnostics())[0],/канал підтверджених входів/);
+ }finally{keys.forEach((k,i)=>{if(old[i]===undefined)delete process.env[k];else process.env[k]=old[i];});}
+});
+test("REST-only expires by server generation time and preserves valid coverage telemetry",async()=>{
+ const keys=["HOOK_CONFIRMED_FEED","HOOK_CONFIRMED_REST_ONLY"] as const;
+ const old=keys.map(k=>process.env[k]);keys.forEach(k=>process.env[k]="1");
+ try{
+   let clock=now+5000,generatedAt=now,observed=1;
+   const payload=()=>({success:true,version:1,cacheOnly:true,scope:{exchange:"binance",marketType:"futures",timeframe:"1m",minVolumeUsd:0},
+     generatedAt,scannedCoins:1,scannedPatterns:1,candidateLimit:100,count:1,confirmedCount:1,
+     rotationCoverage:{universe:100,checkedLatestClose:1,attemptedSinceClose:1,neverChecked:99,latestCloseAt:now,
+       catalogAt:now,lastAttemptAt:now,lastCompletedAt:now,freshRows:1,batchBudget:75,
+       firstCheckCoverage:{windowMs:180000,windowElapsed:false,observed,checkedWithinWindow:1,checkedAfterWindow:0,
+         notYetChecked:99,missedWindow:null,p50Ms:0,p95Ms:0,maxMs:0}},
+     journalEnabled:false,eventIds:[],data:[coin]});
+   const source=new HookFormationSources((async()=>Response.json(payload())) as typeof fetch,()=>clock);
+   await source.refresh(settings);
+   assert.equal(source.eligibleSignals(settings).length,1);
+   assert.equal(source.coverage(settings)[0].upstream?.rotationCoverage?.firstCheckCoverage?.notYetChecked,99);
+   clock=now+12000;
+   assert.equal(source.eligibleSignals(settings).length,0,"a delayed response cannot extend the producer snapshot lifetime");
+   await source.refresh(settings);
+   assert.match(Object.values(source.diagnostics())[0],/застарів до отримання/);
+   source.invalidate();
+   generatedAt=clock;observed=99;
+   await source.refresh(settings);
+   assert.equal(source.eligibleSignals(settings).length,1);
+   assert.equal(source.coverage(settings)[0].upstream?.rotationCoverage?.firstCheckCoverage,undefined,"invalid optional telemetry is not trading authority");
+   source.invalidate();clock=now+61000;generatedAt=now+59000;
+   await source.refresh(settings);
+   assert.equal(source.eligibleSignals(settings).length,0);
+   assert.match(Object.values(source.diagnostics())[0],/застарів до отримання/);
+ }finally{keys.forEach((k,i)=>{if(old[i]===undefined)delete process.env[k];else process.env[k]=old[i];});}
 });

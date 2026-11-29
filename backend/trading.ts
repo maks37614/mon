@@ -81,7 +81,9 @@ export class Trading {
   private timer: ReturnType<typeof setInterval> | null = null;
   private rejectedEntries = new Map<string, number>();
   private autoDecisions=new Map<string,{at:number;reason:string;state:"skipped"|"opened"|"pending"}>();
-  private recordAutoDecision(id:string,state:"skipped"|"opened"|"pending",reason:string) {
+  private recordAutoDecision(signal:Signal,mode:Mode,state:"skipped"|"opened"|"pending",reason:string) {
+    const id=signal.id;
+    this.sources?.recordEntryDecision(signal,mode,state,reason);
     this.autoDecisions.delete(id);
     this.autoDecisions.set(id,{at:Date.now(),state,reason});
     while(this.autoDecisions.size>300) this.autoDecisions.delete(this.autoDecisions.keys().next().value!);
@@ -309,7 +311,7 @@ export class Trading {
         return {...signal,canEnter:!reasons.length,entryReasons:reasons,
           lastAutoDecision:last && now-last.at<15*60_000?last:null};
       }),
-      scanner: { ...this.store.get<any>("scanner", {}), ...(this.sources ? { sourceErrors: this.sources.diagnostics(s), sourceCounts: this.sources.counts(s), sourceCoverage: this.sources.coverage(s) } : {}) },
+      scanner: { ...this.store.get<any>("scanner", {}), ...(this.sources ? { sourceErrors: this.sources.diagnostics(s), sourceCounts: this.sources.counts(s), sourceCoverage: this.sources.coverage(s), sourceReceipts: this.sources.receiptDiagnostics() } : {}) },
       logs: this.store.get<any[]>("logs", []),
       liveAllowed: this.liveAllowed,
       credentials: {
@@ -444,14 +446,14 @@ export class Trading {
                 this.lastAutoAttemptAt=Date.now();
                 await this.enterLocked(signal, true);
                 const current=this.book(s.mode);
-                this.recordAutoDecision(signal.id,current.positions.some(p=>p.intent.signal.id===signal.id && p.status==="active")?"opened":"pending",
+                this.recordAutoDecision(signal,s.mode,current.positions.some(p=>p.intent.signal.id===signal.id && p.status==="active")?"opened":"pending",
                   current.positions.some(p=>p.intent.signal.id===signal.id && p.status==="active")?"Позицію відкрито":"Результат виконання потребує узгодження");
               } catch (error) {
                 const message = error instanceof Error ? error.message : "";
                 // Do not expose raw exchange request URLs, signatures, API keys or response bodies.
                 const reason = /^[А-Яа-яІіЇїЄєҐґ]/u.test(message) && !/https?:|api.?key|signature|secret|[{}]/i.test(message)
                   ? message.slice(0,180) : exchangeError(error);
-                this.recordAutoDecision(signal.id,"skipped",reason);
+                this.recordAutoDecision(signal,s.mode,"skipped",reason);
                 const key = signal.exchange + ":" + signal.symbol + ":" + reason;
                 const at = Date.now();
                 if (at - (this.rejectedEntries.get(key) || 0) >= 60_000) {
