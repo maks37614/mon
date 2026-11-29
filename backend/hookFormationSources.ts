@@ -1,5 +1,7 @@
 import { FORMATION_ANALYSIS_VERSION, tfMs, type Exchange, type Settings, type Signal } from "./config";
 import { formationIsVisible, signalAllowsEntry } from "./formationState";
+import { createHash } from "node:crypto";
+import type { HookReceiptStore } from "./hookReceiptStore";
 
 export const HOOK_FORMATION_TIMEFRAMES = ["1m", "5m", "15m", "1h", "4h", "1d"] as const;
 const MAX_AGE = 120_000;
@@ -124,6 +126,34 @@ export function isInsideHookPlan(signal: Signal, price: number) {
 }
 
 export class HookFormationSources {
+  private receipts?: HookReceiptStore;
+  private receiptBusy=false;
+  private receiptError:string|null=null;
+  private nextReceiptAt=0;
+  attachReceiptStore(store:HookReceiptStore){this.receipts=store;}
+  receiptDiagnostics(){return {enabled:!!this.receipts,busy:this.receiptBusy,error:this.receiptError,...this.receipts?.stats()};}
+  private receiptHeader():Record<string,string>{
+    const token=process.env.HOOK_CONFIRMED_TOKEN;
+    return token&&token.length>=32?{Authorization:"Bearer "+token}:{};
+  }
+  private async flushReceipts(){
+    if(!this.receipts||this.receiptBusy||this.now()<this.nextReceiptAt)return;
+    this.receiptBusy=true;
+    this.nextReceiptAt=this.now()+15000;
+    try{
+      const ids=this.receipts.pending(this.now());
+      if(!ids.length)return;
+      this.receipts.attempted(ids,this.now());
+      const result=await this.request("/api/formations/confirmed-entries/ack",{
+        method:"POST",headers:{"Content-Type":"application/json",...this.receiptHeader()},body:JSON.stringify({ids}),
+      },8000);
+      const ack=result.acknowledged;
+      if(!Array.isArray(ack)||new Set(ack).size!==ack.length||ack.some((id:unknown)=>typeof id!=="string"||!ids.includes(id)))throw new Error("Invalid receipt");
+      this.receipts.acknowledge(ack,this.now());
+      this.receiptError=ack.length===ids.length?null:"Не всі квитанції підтверджено h00k";
+    }catch{this.receiptError="Не вдалося підтвердити доставку h00k";}
+    finally{this.receiptBusy=false;}
+  }
   private snapshots = new Map<string, Snapshot>();
   private jobs = new Map<string, Promise<void>>();
   private errors = new Map<string, string>();
@@ -144,9 +174,9 @@ export class HookFormationSources {
     this.earlyJobs.clear();
   }
   constructor(private fetcher: typeof fetch = fetch, private now: () => number = Date.now) {}
-  private async request(path: string, init: RequestInit = {}) {
+  private async request(path: string, init: RequestInit = {}, timeoutMs=45_000) {
     const response = await this.fetcher(new URL(path, "https://h00k.top"), {
-      ...init, redirect: "error", cache: "no-store", signal: AbortSignal.any([this.generationController.signal,AbortSignal.timeout(45_000)]),
+      ...init, redirect: "error", cache: "no-store", signal: AbortSignal.any([this.generationController.signal,AbortSignal.timeout(timeoutMs)]),
     });
     if (!response.ok) throw new HookHttpError(response.status,retryAfter(response.headers.get("Retry-After"),this.now()));
     const body = await response.json().catch(error=>{
@@ -173,12 +203,13 @@ export class HookFormationSources {
     const job = (async () => {
       try {
         let data: unknown;
+        let receivedEventIds:string[]=[];
         if (source === "regular") {
           const query = new URLSearchParams({exchange, timeframe, marketType:"futures", minVolume:String(minVolumeUsd)});
           // Opt-in until the matching h00k server endpoint is deployed and verified.
           // Never fall back silently on a version/scope mismatch.
           const confirmedFeed = process.env.HOOK_CONFIRMED_FEED === "1";
-          const body=await this.request((confirmedFeed ? "/api/formations/confirmed-entries?" : "/api/screener/scan?") + query);
+          const body=await this.request((confirmedFeed ? "/api/formations/confirmed-entries?" : "/api/screener/scan?") + query,confirmedFeed?{headers:this.receiptHeader()}:{});
           if (confirmedFeed) {
             const s=body.scope, at=this.now();
             if(body.version!==1 || s?.exchange!==exchange || s?.timeframe!==timeframe ||
@@ -187,6 +218,26 @@ export class HookFormationSources {
               !Array.isArray(body.data) || !Number.isSafeInteger(body.confirmedCount) ||
               body.confirmedCount!==body.data.reduce((n:number,c:any)=>n+(Array.isArray(c?.formations)?c.formations.length:0),0))
               throw new Error("Некоректна версія, область або час каналу підтверджених входів");
+            if(body.journalEnabled===true){
+              if(!this.receipts)throw new Error("Не налаштовано журнал отримання входів h00k");
+              const expected=new Set<string>();
+              for(const coin of body.data){
+                if(!coin||coin.exchange!==exchange||coin.timeframe!==timeframe||!Array.isArray(coin.formations))
+                  throw new Error("Некоректна область квитанції h00k");
+                for(const f of coin.formations){
+                  const v=f?.validation, p=v?.regularPlan;
+                  const at=f?.status==="retest"?p?.retestClosedAt:p?.breakoutClosedAt;
+                  if(!["breakout","retest"].includes(f?.status)||v?.passed!==true||v?.confirmed!==true||
+                    typeof f?.id!=="string"||typeof coin.symbol!=="string"||!Number.isSafeInteger(at))
+                    throw new Error("Некоректна подія підтвердженого входу");
+                  expected.add(createHash("sha256").update(JSON.stringify([exchange,coin.symbol,timeframe,f.id,f.status,at])).digest("hex"));
+                }
+              }
+              if(!Array.isArray(body.eventIds)||body.eventIds.length!==expected.size||
+                new Set(body.eventIds).size!==expected.size||body.eventIds.some((id:unknown)=>typeof id!=="string"||!expected.has(id)))
+                throw new Error("Некоректні ID підтверджених входів h00k");
+              receivedEventIds=body.eventIds;
+            }else if(this.receipts)throw new Error("Журнал підтверджених входів h00k вимкнено");
           }
           data=body.data;
           if (body.count!==undefined && (!Array.isArray(data) || body.count!==data.length))
@@ -234,6 +285,8 @@ export class HookFormationSources {
           const patterns=source==="regular"?coin?.formations:coin?.earlyFormations;
           return sum+(Array.isArray(patterns)?patterns.length:0);
         },0);
+        // Durable receipt records prove transport, not eligibility or order execution.
+        if(receivedEventIds.length)this.receipts!.receive(receivedEventIds,now);
         this.snapshots.set(key, {rejected,rows,startedAt:started,checkedAt:now,receivedCoins:list.length,receivedPatterns,responseMs:Math.max(0,now-started)});
         // Bound the number of snapshots even when callers change filters without invalidating.
         while (this.snapshots.size>24) this.snapshots.delete(this.snapshots.keys().next().value!);
@@ -267,6 +320,7 @@ export class HookFormationSources {
         tasks.push(this.refreshScope(settings.exchange,tf,source,settings.hookMinVolumeUsd ?? 0));
     }
     await Promise.all(tasks);
+    void this.flushReceipts();
   }
   private activeRows(settings: Settings, source: Source): Row[] {
     if (!enabled(settings,source)) return [];
