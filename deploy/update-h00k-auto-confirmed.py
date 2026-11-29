@@ -71,9 +71,9 @@ def main():
     code="""let t='';process.stdin.on('data',c=>t+=c);process.stdin.on('end',async()=>{try{
 const {token,scope}=JSON.parse(t);
 for(const timeframe of scope.timeframes){
-const q=new URLSearchParams({exchange:scope.exchange,marketType:'futures',timeframe,minVolume:String(scope.minVolume)});
+const q=new URLSearchParams({exchange:scope.exchange,marketType:'futures',timeframe,minVolume:String(scope.minVolume),cacheOnly:'1'});
 const r=await fetch('https://h00k.top/api/formations/confirmed-entries?'+q,{headers:{Authorization:'Bearer '+token},signal:AbortSignal.timeout(45000),redirect:'error'});
-const b=await r.json();if(!r.ok||b.success!==true||b.version!==1||b.journalEnabled!==true||!Array.isArray(b.data)||b.scope?.exchange!==scope.exchange||b.scope?.timeframe!==timeframe||b.scope?.minVolumeUsd!==scope.minVolume||b.scope?.marketType!=='futures'||!b.rotationCoverage)throw Error('Feed not ready for requested scope');
+const b=await r.json();if(!r.ok||b.success!==true||b.version!==1||b.journalEnabled!==true||b.cacheOnly!==true||!Array.isArray(b.data)||b.scope?.exchange!==scope.exchange||b.scope?.timeframe!==timeframe||b.scope?.minVolumeUsd!==scope.minVolume||b.scope?.marketType!=='futures'||!b.rotationCoverage)throw Error('Feed not ready for requested scope');
 }
 console.log('Confirmed feed ready');
 }catch(e){console.error('Confirmed feed preflight failed');process.exitCode=1}})"""
@@ -91,7 +91,7 @@ console.log('Confirmed feed ready');
     # Retain exact image reference, env, mounts, restart policy and resource limits.
     config["Image"]=a.image
     config["Hostname"]=""
-    config["Env"]=[k+"="+v for k,v in {**env,"HOOK_CONFIRMED_FEED":"1","HOOK_CONFIRMED_JOURNAL":"1","HOOK_CONFIRMED_WS":"1","HOOK_CONFIRMED_TOKEN":token,"ENABLE_LIVE_TRADING":"false"}.items()]
+    config["Env"]=[k+"="+v for k,v in {**env,"HOOK_CONFIRMED_FEED":"1","HOOK_CONFIRMED_JOURNAL":"1","HOOK_CONFIRMED_WS":"0","HOOK_CONFIRMED_REST_ONLY":"1","HOOK_CONFIRMED_TOKEN":token,"ENABLE_LIVE_TRADING":"false"}.items()]
     # Preserve anonymous volume identity explicitly; never create a fresh /data.
     represented={m.get("Target") for m in (host.get("Mounts") or [])}
     for bind in host.get("Binds") or []:
