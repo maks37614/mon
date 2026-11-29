@@ -4,7 +4,7 @@ const RETENTION_MS=72*3600000;
 export class HookReceiptStore {
   private lastPrune=0;
   constructor(private store:Store) {
-    store.db.exec("CREATE TABLE IF NOT EXISTS hook_entry_receipts (id TEXT PRIMARY KEY, received_at INTEGER NOT NULL, ack_at INTEGER); CREATE INDEX IF NOT EXISTS hook_entry_receipts_pending ON hook_entry_receipts(ack_at,received_at);");
+    store.db.exec("CREATE TABLE IF NOT EXISTS hook_entry_receipts (id TEXT PRIMARY KEY, received_at INTEGER NOT NULL, ack_at INTEGER, last_attempt_at INTEGER); CREATE INDEX IF NOT EXISTS hook_entry_receipts_pending ON hook_entry_receipts(ack_at,received_at);");
   }
   receive(ids:readonly string[], now=Date.now()) {
     const insert=this.store.db.prepare("INSERT OR IGNORE INTO hook_entry_receipts(id,received_at) VALUES (?,?)");
@@ -17,7 +17,11 @@ export class HookReceiptStore {
       this.store.db.prepare("DELETE FROM hook_entry_receipts WHERE received_at<?").run(now-RETENTION_MS);
       this.lastPrune=now;
     }
-    return (this.store.db.prepare("SELECT id FROM hook_entry_receipts WHERE ack_at IS NULL AND received_at>=? ORDER BY received_at,id LIMIT 128").all(now-RETENTION_MS) as {id:string}[]).map(r=>r.id);
+    return (this.store.db.prepare("SELECT id FROM hook_entry_receipts WHERE ack_at IS NULL AND received_at>=? ORDER BY COALESCE(last_attempt_at,0),received_at,id LIMIT 128").all(now-RETENTION_MS) as {id:string}[]).map(r=>r.id);
+  }
+  attempted(ids:readonly string[],now=Date.now()){
+    const update=this.store.db.prepare("UPDATE hook_entry_receipts SET last_attempt_at=? WHERE id=?");
+    this.store.transaction(()=>{for(const id of ids)update.run(now,id);});
   }
   acknowledge(ids:readonly string[],now=Date.now()){
     const update=this.store.db.prepare("UPDATE hook_entry_receipts SET ack_at=COALESCE(ack_at,?) WHERE id=?");
