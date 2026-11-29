@@ -2,6 +2,7 @@ import { FORMATION_ANALYSIS_VERSION, tfMs, type Exchange, type Settings, type Si
 import { formationIsVisible, signalAllowsEntry } from "./formationState";
 import { createHash } from "node:crypto";
 import type { HookReceiptStore } from "./hookReceiptStore";
+import { HookEntryWake } from "./hookEntryWake";
 
 export const HOOK_FORMATION_TIMEFRAMES = ["1m", "5m", "15m", "1h", "4h", "1d"] as const;
 const MAX_AGE = 120_000;
@@ -126,6 +127,17 @@ export function isInsideHookPlan(signal: Signal, price: number) {
 }
 
 export class HookFormationSources {
+  private wake?:HookEntryWake;
+  startWake(settings:()=>Settings){
+    if(this.wake)return;
+    this.wake=new HookEntryWake((exchange,timeframe)=>{
+      const s=settings();
+      if(s.exchange===exchange&&s.timeframes.includes(timeframe)&&enabled(s,"regular"))
+        void this.refreshScope(exchange,timeframe,"regular",s.hookMinVolumeUsd??0);
+    });
+    this.wake.start();
+  }
+  stopWake(){this.wake?.stop();this.wake=undefined;}
   private receipts?: HookReceiptStore;
   private receiptBusy=false;
   private receiptError:string|null=null;
@@ -134,7 +146,7 @@ export class HookFormationSources {
   attachReceiptStore(store:HookReceiptStore){this.receipts=store;}
   receiptDiagnostics(){
     try{return {enabled:!!this.receipts,busy:this.receiptBusy,error:this.receiptError,decisionAuditError:this.decisionAuditError,
-      ...this.receipts?.stats(),decisions:this.receipts?.decisionStats()};}
+      ...this.receipts?.stats(),decisions:this.receipts?.decisionStats(),wake:this.wake?.stats()};}
     catch{return {enabled:!!this.receipts,error:"Не вдалося прочитати локальний журнал h00k"};}
   }
   recordEntryDecision(signal:Signal,mode:"paper"|"live",state:"opened"|"pending"|"skipped",reason:string){
