@@ -13,6 +13,8 @@ export function formationIsVisible(signal: Signal, settings: Settings, now = Dat
 }
 
 export function signalAllowsEntry(signal: Signal, settings: Settings, now = Date.now()) {
-  return signal.source !== "hook_early" && formationIsVisible(signal, settings, now) &&
+  return signal.source !== "hook_early" &&
+    (signal.source !== "hook_regular" || signal.status === "confirmed") &&
+    formationIsVisible(signal, settings, now) &&
     now - signal.candleAt <= settings.maxSignalAgeSeconds * 1000;
 }
