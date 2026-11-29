@@ -260,7 +260,7 @@ export class HookFormationSources {
               if(!rotation||rotation.universe!==body.candidateLimit||rotation.freshRows!==body.scannedCoins||
                 !count(rotation.checkedLatestClose)||!count(rotation.attemptedSinceClose)||!count(rotation.neverChecked)||
                 rotation.freshRows>rotation.checkedLatestClose||
-                !timestamp(rotation.latestCloseAt)||rotation.latestCloseAt%tfMs(timeframe)!==0||
+                !timestamp(rotation.latestCloseAt)||rotation.latestCloseAt!==Math.floor(body.generatedAt/tfMs(timeframe))*tfMs(timeframe)||
                 !timestamp(rotation.catalogAt)||at-rotation.catalogAt>MAX_AGE||
                 (rotation.lastAttemptAt!==null&&!timestamp(rotation.lastAttemptAt))||
                 (rotation.lastCompletedAt!==null&&!timestamp(rotation.lastCompletedAt))||
@@ -385,12 +385,21 @@ export class HookFormationSources {
     await Promise.all(tasks);
     void this.flushReceipts();
   }
+  private snapshotActive(snapshot:Snapshot|undefined,timeframe:string,now:number):snapshot is Snapshot{
+    if(!snapshot||now<snapshot.checkedAt||now-snapshot.checkedAt>=REFRESH_MS)return false;
+    const rotation=snapshot.upstream?.rotationCoverage;
+    if(rotation){
+      const interval=tfMs(timeframe);
+      if(!interval||rotation.latestCloseAt!==Math.floor(now/interval)*interval)return false;
+    }
+    return true;
+  }
   private activeRows(settings: Settings, source: Source): Row[] {
     if (!enabled(settings,source)) return [];
     const now=this.now();
     return settings.timeframes.flatMap(tf=>{
       const snapshot=this.snapshots.get(scope(settings.exchange,tf,source,settings.hookMinVolumeUsd ?? 0));
-      if (!snapshot || now < snapshot.checkedAt || now-snapshot.checkedAt >= REFRESH_MS) return [];
+      if (!this.snapshotActive(snapshot,tf,now)) return [];
       return [...snapshot.rows.values()].filter(row=>row.until>now);
     });
   }
@@ -407,7 +416,7 @@ export class HookFormationSources {
       signal.exchange!==settings.exchange || !settings.timeframes.includes(signal.timeframe)) return;
     const now=this.now();
     const snapshot=this.snapshots.get(scope(settings.exchange,signal.timeframe,"regular",settings.hookMinVolumeUsd??0));
-    if(!snapshot || now<snapshot.checkedAt || now-snapshot.checkedAt>=REFRESH_MS) return;
+    if(!this.snapshotActive(snapshot,signal.timeframe,now)) return;
     const row=snapshot.rows.get(signal.id);
     return row && row.until>now && sameSignal(signal,row.signal)?row:undefined;
   }
@@ -438,7 +447,7 @@ export class HookFormationSources {
     return settings.timeframes.flatMap(timeframe=>(["regular","early"] as const).filter(source=>enabled(settings,source)).map(source=>{
       const key=scope(settings.exchange,timeframe,source,settings.hookMinVolumeUsd ?? 0), snapshot=this.snapshots.get(key);
       const supported=(HOOK_FORMATION_TIMEFRAMES as readonly string[]).includes(timeframe);
-      const active=!!snapshot && now>=snapshot.checkedAt && now-snapshot.checkedAt<REFRESH_MS;
+      const active=this.snapshotActive(snapshot,timeframe,now);
       const rows=active?[...snapshot!.rows.values()].filter(row=>row.until>now):[];
       const connection=this.connections.get(key);
       const rejectionCounts: Rejections = {...(active ? snapshot?.rejected : {})};
