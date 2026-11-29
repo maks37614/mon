@@ -30,6 +30,7 @@ const db=new DatabaseSync(path.join(process.env.DATA_DIR||'/data','mon.sqlite'),
 function get(k){const r=db.prepare('SELECT value FROM kv WHERE key=?').get(k);return r?JSON.parse(r.value):{};}
 const s=get('settings');
 if((s.mode||'paper')!=='paper'||s.autoEntries===true)throw Error('Select paper mode and pause automatic entries first');
+if(s.hookRegularFormations===false)throw Error('Enable regular h00k formations before updating');
 for(const m of ['paper','live']){
  const b=get('book:'+m);
  if(b.positions?.length||b.pending?.length)throw Error('Open positions or pending orders: update refused');
