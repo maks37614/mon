@@ -309,7 +309,7 @@ export class Trading {
         return {...signal,canEnter:!reasons.length,entryReasons:reasons,
           lastAutoDecision:last && now-last.at<15*60_000?last:null};
       }),
-      scanner: { ...this.store.get<any>("scanner", {}), ...(this.sources ? { sourceErrors: this.sources.diagnostics(s), sourceCounts: this.sources.counts(s), sourceCoverage: this.sources.coverage(s) } : {}) },
+      scanner: { ...this.store.get<any>("scanner", {}), ...(this.sources ? { sourceErrors: this.sources.diagnostics(s), sourceCounts: this.sources.counts(s), sourceCoverage: this.sources.coverage(s), sourceReceipts: this.sources.receiptDiagnostics() } : {}) },
       logs: this.store.get<any[]>("logs", []),
       liveAllowed: this.liveAllowed,
       credentials: {
